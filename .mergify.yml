@@ -13,8 +13,8 @@ pull_request_rules:
     - body~=labels:.*early-semver-patch
     - body~=labels:.*early-semver-minor
     - 'title=flake.lock: Update'
-  - status-success=Test (ubuntu-22.04, 3, temurin@25, rootJS)
-  - status-success=Test (ubuntu-22.04, 3, temurin@25, rootJVM)
+  - check-success=Test (ubuntu-22.04, 3, temurin@25, rootJS)
+  - check-success=Test (ubuntu-22.04, 3, temurin@25, rootJVM)
   actions:
     merge: {}
 - name: Label core PRs
