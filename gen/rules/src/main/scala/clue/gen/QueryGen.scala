@@ -243,7 +243,7 @@ trait QueryGen extends Generator {
                // A selection with fragments on subtypes must select `__typename` next to them, so
                // the generated decoder (see Generator.addModuleDefs) can tell subtypes apart.
                _        <- Result.fromProblems(
-                             validateTypenameSelections(schema, fragMap, rootType, op.query)
+                             validateTypenameSelections(schema, fragMap, rootType, op.query, op.location)
                            )
                // A spliced subquery (rendered as a placeholder selection, see `splicePlaceholder`)
                // is only recognized by `resolveData` as the whole selection set of a field;
@@ -342,11 +342,11 @@ trait QueryGen extends Generator {
             }
           val next: Option[GType]         = currentType.flatMap(_.field(name)).flatMap(_.underlyingObject)
           argVars ++ fromDirectives(directives) ++ go(child, next)
-        case Query.UntypedInlineFragment(tpnme, directives, child)    =>
+        case Query.UntypedInlineFragment(tpnme, directives, child, _) =>
           fromDirectives(directives) ++ go(child,
                                            tpnme.flatMap(schema.definition).orElse(currentType)
           )
-        case Query.UntypedFragmentSpread(name, directives)            =>
+        case Query.UntypedFragmentSpread(name, directives, _)         =>
           fromDirectives(directives) ++
             fragMap
               .get(name)
@@ -405,19 +405,19 @@ trait QueryGen extends Generator {
       tpnme.forall(t => currentType.forall(ct => schema.definition(t).forall(td => ct <:< td)))
 
     selections.flatMap {
-      case Query.Group(inner)                                                         =>
+      case Query.Group(inner)                                                            =>
         flattenSelections(schema, fragmentsMap, inner, currentType, conditional)
-      case Query.UntypedFragmentSpread(name, directives)                              =>
+      case Query.UntypedFragmentSpread(name, directives, location)                       =>
         fragmentsMap.get(name).toList.flatMap { frag =>
           flattenSelections(
             schema,
             fragmentsMap,
-            List(Query.UntypedInlineFragment(frag.tpnme.some, directives, frag.child)),
+            List(Query.UntypedInlineFragment(frag.tpnme.some, directives, frag.child, location)),
             currentType,
             conditional
           )
         }
-      case Query.UntypedInlineFragment(tpnme, directives, child) if isSameType(tpnme) =>
+      case Query.UntypedInlineFragment(tpnme, directives, child, _) if isSameType(tpnme) =>
         flattenSelections(
           schema,
           fragmentsMap,
@@ -425,10 +425,10 @@ trait QueryGen extends Generator {
           currentType,
           conditional || hasConditionalDirective(directives)
         )
-      case Query.UntypedInlineFragment(tpnme, _, child)                               =>
-        List(FlatSelection(tpnme, child, conditional))
-      case other                                                                      =>
-        List(FlatSelection(none, other, conditional))
+      case Query.UntypedInlineFragment(tpnme, _, child, location)                        =>
+        List(FlatSelection(tpnme, child, conditional, location))
+      case other                                                                         =>
+        List(FlatSelection(none, other, conditional, none))
     }
   }
 
@@ -450,7 +450,8 @@ trait QueryGen extends Generator {
     schema:    Schema,
     fragments: Map[String, UntypedFragment],
     rootType:  GType,
-    query:     Query
+    query:     Query,
+    location:  Option[(Int, Int)]
   ): List[Problem] = {
     def check(
       selections:  List[Query],
@@ -460,7 +461,7 @@ trait QueryGen extends Generator {
       val flat: List[FlatSelection] =
         flattenSelections(schema, fragments, selections, currentType)
 
-      val variantTypeNames: List[String] = flat.collect { case FlatSelection(Some(t), _, _) =>
+      val variantTypeNames: List[String] = flat.collect { case FlatSelection(Some(t), _, _, _) =>
         t
       }.distinct
 
@@ -473,7 +474,8 @@ trait QueryGen extends Generator {
         case FlatSelection(
               None,
               sel @ Query.UntypedSelect(TypeSelect, _, _, directives, _, _),
-              conditional
+              conditional,
+              _
             ) if Splice.unapply(sel).isEmpty =>
           conditional || hasConditionalDirective(directives)
       }
@@ -545,23 +547,23 @@ trait QueryGen extends Generator {
       val here: List[Problem] = typenameProblems ++ overlapProblems
 
       val nested: List[Problem] = flat.flatMap {
-        case FlatSelection(None, Query.UntypedSelect(name, _, _, _, child, loc), _) =>
+        case FlatSelection(None, Query.UntypedSelect(name, _, _, _, child, loc), _, _) =>
           val next =
             MetaTypes
               .get(name)
               .orElse(currentType.flatMap(_.field(name)))
               .flatMap(_.underlyingObject)
           check(selectionsOf(child), next, loc)
-        case FlatSelection(Some(t), child, _)                                       =>
-          check(selectionsOf(child), schema.definition(t), location)
-        case _                                                                      =>
+        case FlatSelection(Some(t), child, _, loc)                                     =>
+          check(selectionsOf(child), schema.definition(t), loc.orElse(location))
+        case _                                                                         =>
           List.empty
       }
 
       here ++ nested
     }
 
-    check(selectionsOf(query), rootType.some, none)
+    check(selectionsOf(query), rootType.some, location)
   }
 
   // A subquery is spliced by rendering it as a placeholder selection (see `splicePlaceholder`);
@@ -595,15 +597,15 @@ trait QueryGen extends Generator {
         else List(Problem(subqueryPlacementMessage, locations = locationOf(q)))
       else
         q match {
-          case Query.UntypedSelect(_, _, _, _, child, _) =>
+          case Query.UntypedSelect(_, _, _, _, child, _)   =>
             check(child, wholeChild = true)
-          case Query.UntypedInlineFragment(_, _, child)  =>
+          case Query.UntypedInlineFragment(_, _, child, _) =>
             check(child, wholeChild = false)
-          case Query.UntypedFragmentSpread(name, _)      =>
+          case Query.UntypedFragmentSpread(name, _, _)     =>
             fragments.get(name).fold(List.empty[Problem])(f => check(f.child, wholeChild = false))
-          case Query.Group(items)                        =>
+          case Query.Group(items)                          =>
             items.flatMap(check(_, wholeChild = false))
-          case _                                         =>
+          case _                                           =>
             List.empty
         }
 
@@ -1107,12 +1109,12 @@ trait QueryGen extends Generator {
                 )
               )
             }
-        case UntypedInlineFragment(_, _, _)                          =>
+        case UntypedInlineFragment(_, _, _, _)                       =>
           // grackle's parser collapses a selection set with a single inline fragment to a bare
           // node instead of wrapping it in a `Group`, so route it through the same
           // flatten-and-classify logic as the `Group` case below (it may itself be a variant).
           go(Group(List(currentAlgebra)), currentType)
-        case UntypedFragmentSpread(_, _)                             =>
+        case UntypedFragmentSpread(_, _, _)                          =>
           // Same reasoning as the bare-inline-fragment case above.
           go(Group(List(currentAlgebra)), currentType)
         case Group(selections)                                       =>
@@ -1132,13 +1134,13 @@ trait QueryGen extends Generator {
               .map { // Resolve groups
                 case (Some(typeName), items) =>
                   (typeName.some,
-                   items.map { case (FlatSelection(_, child, _), idx) =>
+                   items.map { case (FlatSelection(_, child, _, _), idx) =>
                      (go(child, getType(typeName).some), idx)
                    }
                   )
                 case (None, items)           =>
                   (none,
-                   items.map { case (FlatSelection(_, q, _), idx) => (go(q, currentType), idx) }
+                   items.map { case (FlatSelection(_, q, _, _), idx) => (go(q, currentType), idx) }
                   )
               }
 
@@ -1174,8 +1176,11 @@ trait QueryGen extends Generator {
                   .collectFirst {
                     // A splice placeholder is an aliased `__typename` but not a discriminator, the
                     // same exclusion `validateTypenameSelections` makes.
-                    case FlatSelection(None, sel @ UntypedSelect(TypeSelect, alias, _, _, _, _), _)
-                        if Splice.unapply(sel).isEmpty =>
+                    case FlatSelection(None,
+                                       sel @ UntypedSelect(TypeSelect, alias, _, _, _, _),
+                                       _,
+                                       _
+                        ) if Splice.unapply(sel).isEmpty =>
                       (alias.getOrElse(TypeSelect), alias.isDefined)
                   }
                   .getOrElse(
@@ -1486,9 +1491,12 @@ trait QueryGen extends Generator {
 // the type condition for a fragment on a proper subtype, `None` for a base-level select.
 // `conditional` is true when an enclosing same-type fragment/spread that was unwrapped carried
 // `@skip`/`@include`, so the item may be absent from the response even though it looks unconditional
-// here. Top-level (not nested in the trait) so pattern matches on it need no outer-reference check.
+// here. `location` is the source location of a variant fragment (or of the spread it came from),
+// if grackle's parser recorded it. Top-level (not nested in the trait) so pattern matches on it need
+// no outer-reference check.
 private[gen] final case class FlatSelection(
   variant:     Option[String],
   query:       Query,
-  conditional: Boolean
+  conditional: Boolean,
+  location:    Option[(Int, Int)]
 )
