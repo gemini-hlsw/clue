@@ -19,7 +19,7 @@ object Settings {
     val monocle                = "3.3.0"
     val munit                  = "1.3.6"
     val munitCatsEffect        = "2.2.1"
-    val otel4s                 = "1.2.0"
+    val otel4s                 = "1.3.0"
     val otel4sSdk              = "0.19.5"
     val http4sOtel4sMiddleware = "0.20.1"
     val scalaFix               = scalafix.sbt.BuildInfo.scalafixVersion
