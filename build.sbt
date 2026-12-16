@@ -1,3 +1,5 @@
+import com.typesafe.tools.mima.core._
+
 lazy val V = _root_.scalafix.sbt.BuildInfo
 
 ThisBuild / tlBaseVersion     := "0.63"
@@ -84,11 +86,16 @@ lazy val core =
       moduleName       := "clue-core",
       buildInfoPackage := "clue",
       buildInfoKeys    := Seq[BuildInfoKey](name, version),
+      // `DefinitionRefs` was private
+      mimaBinaryIssueFilters ++= Seq(
+        ProblemFilters.exclude[MissingClassProblem]("clue.GraphQLDocuments$DefinitionRefs"),
+        ProblemFilters.exclude[MissingClassProblem]("clue.GraphQLDocuments$DefinitionRefs$")
+      ),
       libraryDependencies ++=
         Settings.Libraries.Cats.value ++
           Settings.Libraries.CatsEffect.value ++
           Settings.Libraries.Fs2.value ++
-          Settings.Libraries.Grackle.value ++
+          Settings.Libraries.GrackleDocument.value ++
           Settings.Libraries.Log4Cats.value ++
           Settings.Libraries.DisciplineMUnit.value ++
           Settings.Libraries.MUnitCatsEffect.value ++

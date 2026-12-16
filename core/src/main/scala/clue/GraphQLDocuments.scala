@@ -3,7 +3,10 @@
 
 package clue
 
-import grackle.Ast
+import grackle.DefinitionSummary
+import grackle.ExecutableDocument
+import grackle.FieldRef
+import grackle.VariableType
 
 /**
  * Pure helpers used by the `gql` macro to assemble and inspect GraphQL documents parsed by
@@ -59,39 +62,32 @@ private[clue] object GraphQLDocuments {
    * useful for a single-operation document (as `wrapVariableDefs` always produces), and as the
    * defensive fallback for a splice `spliceScopes` couldn't place.
    */
-  def headerVariables(doc: Ast.Document): Map[String, Ast.Type] =
-    doc
-      .collect { case op: Ast.OperationDefinition.Operation => op }
-      .flatMap(_.variables)
-      .map(v => v.name.value -> v.tpe)
-      .toMap
+  def headerVariables(doc: ExecutableDocument): Map[String, VariableType] =
+    operations(doc).flatMap(_.variables).map(v => v.name -> v.tpe).toMap
+
+  private def operations(doc: ExecutableDocument): List[DefinitionSummary.Operation] =
+    doc.definitions.collect { case op: DefinitionSummary.Operation => op }
+
+  private def fragments(doc: ExecutableDocument): List[DefinitionSummary.Fragment] =
+    doc.definitions.collect { case fd: DefinitionSummary.Fragment => fd }
+
+  private def declaredVariables(op: DefinitionSummary.Operation): Map[String, VariableType] =
+    op.variables.map(v => v.name -> v.tpe).toMap
+
+  private def operationLabel(op: DefinitionSummary.Operation): String =
+    op.name.fold("operation")(n => s"operation [$n]")
 
   // Splice index of a placeholder field (`{ clue_splice_N: __typename }`), if `f` is one.
-  private def spliceIndexOf(f: Ast.Selection.Field): Option[Int] =
-    (f.name.value, f.alias.map(_.value)) match {
+  private def spliceIndexOf(f: FieldRef): Option[Int] =
+    (f.name, f.alias) match {
       case ("__typename", Some(SpliceAlias(n))) => Some(n.toInt)
       case _                                    => None
     }
 
-  // Every placeholder field's splice index found in `selections`, recursing into plain fields and
-  // inline fragments; a fragment spread is opaque here (its target's own definition is walked
-  // separately, as a top-level `FragmentDefinition`).
-  private def spliceIndices(selections: List[Ast.Selection]): List[Int] =
-    selections.flatMap {
-      case f: Ast.Selection.Field          =>
-        spliceIndexOf(f) match {
-          case Some(i) => List(i)
-          case None    => spliceIndices(f.selectionSet)
-        }
-      case i: Ast.Selection.InlineFragment => spliceIndices(i.selectionSet)
-      case _: Ast.Selection.FragmentSpread => Nil
-    }
-
-  // The variables every operation in `doc` declares, as one map per operation.
-  private def operationVariableMaps(doc: Ast.Document): List[Map[String, Ast.Type]] =
-    doc.collect { case op: Ast.OperationDefinition.Operation =>
-      op.variables.map(v => v.name.value -> v.tpe).toMap
-    }
+  // Every placeholder field's splice index found in `defn`, at any depth. Fragment spreads are not
+  // followed: a spread's target is a definition of its own.
+  private def spliceIndices(defn: DefinitionSummary): List[Int] =
+    defn.fields.flatMap(spliceIndexOf)
 
   // The variables safe to assume in scope inside a fragment definition: those every operation in
   // `doc` declares, with the same type. A fragment must be valid wherever it's spread, so only a
@@ -99,8 +95,8 @@ private[clue] object GraphQLDocuments {
   // operation, that intersection is exactly that operation's variables (today's single-operation
   // behaviour). With no operations at all (e.g. a subquery's own document, or a fragment-only
   // document), there is nothing to intersect, so nothing is in scope.
-  private def fragmentScope(doc: Ast.Document): Map[String, Ast.Type] =
-    operationVariableMaps(doc) match {
+  private def fragmentScope(doc: ExecutableDocument): Map[String, VariableType] =
+    operations(doc).map(declaredVariables) match {
       case Nil          => Map.empty
       case head :: tail =>
         tail.foldLeft(head)((scope, vars) =>
@@ -119,37 +115,15 @@ private[clue] object GraphQLDocuments {
    * fragment's selection set) is simply absent from the result; the caller falls back to
    * `headerVariables` for any index missing here.
    */
-  def spliceScopes(doc: Ast.Document): Map[Int, Map[String, Ast.Type]] = {
+  def spliceScopes(doc: ExecutableDocument): Map[Int, Map[String, VariableType]] = {
     val fragScope = fragmentScope(doc)
-
-    def collect(
-      selections: List[Ast.Selection],
-      scope:      Map[String, Ast.Type]
-    ): Map[Int, Map[String, Ast.Type]] =
-      selections.foldLeft(Map.empty[Int, Map[String, Ast.Type]]) { (acc, sel) =>
-        sel match {
-          case f: Ast.Selection.Field          =>
-            spliceIndexOf(f) match {
-              case Some(i) => acc + (i -> scope)
-              case None    => acc ++ collect(f.selectionSet, scope)
-            }
-          case i: Ast.Selection.InlineFragment => acc ++ collect(i.selectionSet, scope)
-          case _: Ast.Selection.FragmentSpread => acc
-        }
+    doc.definitions.flatMap { defn =>
+      val scope = defn match {
+        case op: DefinitionSummary.Operation => declaredVariables(op)
+        case _: DefinitionSummary.Fragment   => fragScope
       }
-
-    doc.foldLeft(Map.empty[Int, Map[String, Ast.Type]]) { (acc, defn) =>
-      val found = defn match {
-        case op: Ast.OperationDefinition.Operation      =>
-          collect(op.selectionSet, op.variables.map(v => v.name.value -> v.tpe).toMap)
-        case qs: Ast.OperationDefinition.QueryShorthand =>
-          collect(qs.selectionSet, Map.empty)
-        case fd: Ast.FragmentDefinition                 =>
-          collect(fd.selectionSet, fragScope)
-        case _                                          => Map.empty[Int, Map[String, Ast.Type]]
-      }
-      acc ++ found
-    }
+      spliceIndices(defn).map(_ -> scope)
+    }.toMap
   }
 
   /**
@@ -158,16 +132,13 @@ private[clue] object GraphQLDocuments {
    * shorthand query), `fragment [Name]` for a splice inside a fragment definition. Used to name the
    * "declaration site" in the macro's caller-check errors.
    */
-  def spliceSites(doc: Ast.Document): Map[Int, String] =
-    doc.flatMap {
-      case op: Ast.OperationDefinition.Operation      =>
-        val label = op.name.fold("operation")(n => s"operation [${n.value}]")
-        spliceIndices(op.selectionSet).map(_ -> label)
-      case qs: Ast.OperationDefinition.QueryShorthand =>
-        spliceIndices(qs.selectionSet).map(_ -> "operation")
-      case fd: Ast.FragmentDefinition                 =>
-        spliceIndices(fd.selectionSet).map(_ -> s"fragment [${fd.name.value}]")
-      case _                                          => Nil
+  def spliceSites(doc: ExecutableDocument): Map[Int, String] =
+    doc.definitions.flatMap { defn =>
+      val label = defn match {
+        case op: DefinitionSummary.Operation => operationLabel(op)
+        case fd: DefinitionSummary.Fragment  => s"fragment [${fd.name}]"
+      }
+      spliceIndices(defn).map(_ -> label)
     }.toMap
 
   /**
@@ -179,72 +150,20 @@ private[clue] object GraphQLDocuments {
    * side has a non-null default value — is deliberately not implemented here, since neither side is
    * available to this check. That only makes this check stricter than the spec, never looser.
    */
-  def usableAs(declared: Ast.Type, required: Ast.Type): Boolean =
+  def usableAs(declared: VariableType, required: VariableType): Boolean =
     (declared, required) match {
-      case (Ast.Type.NonNull(d), Ast.Type.NonNull(r))    => usableAs(d.merge, r.merge)
-      case (Ast.Type.NonNull(d), r)                      => usableAs(d.merge, r)
-      case (_, Ast.Type.NonNull(_))                      => false
-      case (Ast.Type.List(d), Ast.Type.List(r))          => usableAs(d, r)
-      case (Ast.Type.List(_), _) | (_, Ast.Type.List(_)) => false
-      case (d, r)                                        => d == r
+      case (d, r) if r.nonNull && !d.nonNull                      => false
+      case (VariableType.ListOf(d, _), VariableType.ListOf(r, _)) => usableAs(d, r)
+      case (VariableType.Named(d, _), VariableType.Named(r, _))   => d == r
+      case _                                                      => false
     }
 
-  // Every variable `v` references, recursing into list/object values (a variable can appear nested
-  // inside either, e.g. `filter: { ids: [$a, $b] }`).
-  private def variablesIn(v: Ast.Value): Set[String] =
-    v match {
-      case Ast.Value.Variable(name)      => Set(name.value)
-      case Ast.Value.ListValue(values)   => values.flatMap(variablesIn).toSet
-      case Ast.Value.ObjectValue(fields) => fields.flatMap { case (_, fv) => variablesIn(fv) }.toSet
-      case _                             => Set.empty
-    }
-
-  private def variablesInArgs(args: List[(Ast.Name, Ast.Value)]): Set[String] =
-    args.flatMap { case (_, v) => variablesIn(v) }.toSet
-
-  private def variablesInDirectives(directives: List[Ast.Directive]): Set[String] =
-    directives.flatMap(d => variablesInArgs(d.arguments)).toSet
-
-  // What a definition's own selection set (not descending into a spread fragment's own body)
-  // references: the variables mentioned in any field/directive argument, and the names of every
-  // fragment spread anywhere inside it (however deeply nested), which is what a transitive-usage
-  // walk needs to follow.
-  private def selectionRefs(selections: List[Ast.Selection]): (Set[String], Set[String]) =
-    selections.foldLeft((Set.empty[String], Set.empty[String])) { case ((vars, frags), sel) =>
-      sel match {
-        case f: Ast.Selection.Field          =>
-          val (childVars, childFrags) = selectionRefs(f.selectionSet)
-          (vars ++ variablesInArgs(f.arguments) ++ variablesInDirectives(f.directives) ++ childVars,
-           frags ++ childFrags
-          )
-        case i: Ast.Selection.InlineFragment =>
-          val (childVars, childFrags) = selectionRefs(i.selectionSet)
-          (vars ++ variablesInDirectives(i.directives) ++ childVars, frags ++ childFrags)
-        case s: Ast.Selection.FragmentSpread =>
-          (vars ++ variablesInDirectives(s.directives), frags + s.name.value)
-      }
-    }
-
-  // What a definition (operation or fragment) references directly: its own variables/fragment
-  // spreads (`selectionRefs`), the variables in its own directives (an operation's `query (...)
-  // @dir(...)` or a fragment definition's `fragment f on T @dir(...)`), plus the splice indices
-  // found in its own selection set.
-  private case class DefinitionRefs(
-    variables: Set[String],
-    fragments: Set[String],
-    splices:   Set[Int]
-  )
-
-  private def definitionRefs(
-    directives: List[Ast.Directive],
-    selections: List[Ast.Selection]
-  ): DefinitionRefs = {
-    val (vars, frags) = selectionRefs(selections)
-    DefinitionRefs(vars ++ variablesInDirectives(directives),
-                   frags,
-                   spliceIndices(selections).toSet
-    )
-  }
+  // The variables `defn` references directly, including those required by the subqueries it splices.
+  private def directVariables(
+    defn:               DefinitionSummary,
+    spliceRequirements: Map[Int, Set[String]]
+  ): Set[String] =
+    defn.usedVariables ++ spliceIndices(defn).flatMap(spliceRequirements.getOrElse(_, Set.empty))
 
   /**
    * Variables an operation declares but never uses, per GraphQL's "All Variables Used". A variable
@@ -255,37 +174,24 @@ private[clue] object GraphQLDocuments {
    * [Name]` / `operation`), in document order.
    */
   def unusedVariables(
-    doc:                Ast.Document,
+    doc:                ExecutableDocument,
     spliceRequirements: Map[Int, Set[String]]
   ): List[(String, String)] = {
-    val fragmentRefs: Map[String, DefinitionRefs] =
-      doc.collect { case fd: Ast.FragmentDefinition =>
-        fd.name.value -> definitionRefs(fd.directives, fd.selectionSet)
-      }.toMap
+    val fragmentsByName: Map[String, DefinitionSummary.Fragment] =
+      fragments(doc).map(fd => fd.name -> fd).toMap
 
-    // The variables `refs` and everything it transitively spreads (guarded against cycles) counts
+    // The variables `defn` and everything it transitively spreads (guarded against cycles) counts
     // as using, including what any splice inside requires.
-    def usedBy(refs: DefinitionRefs, visited: Set[String]): Set[String] = {
-      val direct =
-        refs.variables ++ refs.splices.flatMap(spliceRequirements.getOrElse(_, Set.empty))
-      refs.fragments.foldLeft(direct) { (acc, name) =>
-        if (visited(name)) acc
-        else
-          fragmentRefs.get(name) match {
-            case Some(fr) => acc ++ usedBy(fr, visited + name)
-            case None     => acc
-          }
-      }
-    }
+    def usedBy(defn: DefinitionSummary, visited: Set[String]): Set[String] =
+      defn.fragmentSpreads.keySet
+        .diff(visited)
+        .flatMap(name => fragmentsByName.get(name).toList.flatMap(usedBy(_, visited + name)))
+        ++ directVariables(defn, spliceRequirements)
 
-    doc
-      .collect { case op: Ast.OperationDefinition.Operation => op }
-      .flatMap { op =>
-        val used  = usedBy(definitionRefs(op.directives, op.selectionSet), Set.empty)
-        val label = op.name.fold("operation")(n => s"operation [${n.value}]")
-        op.variables.map(_.name.value).filterNot(used).map(label -> _)
-      }
-      .distinct
+    operations(doc).flatMap { op =>
+      val used = usedBy(op, Set.empty)
+      op.variables.map(_.name).filterNot(used).map(operationLabel(op) -> _)
+    }.distinct
   }
 
   /**
@@ -296,18 +202,10 @@ private[clue] object GraphQLDocuments {
    * can only under-report.
    */
   def referencedVariables(
-    doc:                Ast.Document,
+    doc:                ExecutableDocument,
     spliceRequirements: Map[Int, Set[String]]
-  ): Set[String] = {
-    val refs: List[DefinitionRefs] = doc.collect {
-      case op: Ast.OperationDefinition.Operation      => definitionRefs(op.directives, op.selectionSet)
-      case qs: Ast.OperationDefinition.QueryShorthand => definitionRefs(Nil, qs.selectionSet)
-      case fd: Ast.FragmentDefinition                 => definitionRefs(fd.directives, fd.selectionSet)
-    }
-    refs.foldLeft(Set.empty[String]) { (acc, r) =>
-      acc ++ r.variables ++ r.splices.flatMap(spliceRequirements.getOrElse(_, Set.empty))
-    }
-  }
+  ): Set[String] =
+    doc.definitions.flatMap(directVariables(_, spliceRequirements)).toSet
 
   /**
    * Fragments defined in `doc` but never spread anywhere in it ("Fragments Must Be Used").
@@ -317,14 +215,8 @@ private[clue] object GraphQLDocuments {
    * that nothing else spreads (e.g. `fragment a { ...b } fragment b { ...a }`, neither reachable
    * from any operation) is therefore not reported. Deliberately not implemented.
    */
-  def unusedFragments(doc: Ast.Document): List[String] = {
-    val defined: List[String] = doc.collect { case fd: Ast.FragmentDefinition => fd.name.value }
-    val spread: Set[String]   = doc.flatMap {
-      case op: Ast.OperationDefinition.Operation      => selectionRefs(op.selectionSet)._2
-      case qs: Ast.OperationDefinition.QueryShorthand => selectionRefs(qs.selectionSet)._2
-      case fd: Ast.FragmentDefinition                 => selectionRefs(fd.selectionSet)._2
-      case _                                          => Set.empty[String]
-    }.toSet
-    defined.filterNot(spread)
+  def unusedFragments(doc: ExecutableDocument): List[String] = {
+    val spread: Set[String] = doc.definitions.flatMap(_.fragmentSpreads.keySet).toSet
+    fragments(doc).map(_.name).filterNot(spread)
   }
 }

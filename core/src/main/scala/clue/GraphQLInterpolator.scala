@@ -4,9 +4,10 @@
 package clue
 
 import cats.syntax.foldable.*
-import grackle.Ast
+import grackle.ExecutableDocument
 import grackle.GraphQLParser
 import grackle.Result
+import grackle.VariableType
 
 import scala.quoted.*
 
@@ -122,8 +123,8 @@ private[clue] object GraphQLInterpolator {
     // Parse `text`, aborting the macro expansion at `pos` with `describe(problemMessages)` on a
     // parse failure. Any warnings are surfaced as compile warnings at `pos` before continuing;
     // grackle's parser does not currently produce warnings, so this is future-proofing.
-    def parseOrAbort(text: String, pos: Position, describe: String => String): Ast.Document =
-      parser.parseText(text) match {
+    def parseOrAbort(text: String, pos: Position, describe: String => String): ExecutableDocument =
+      ExecutableDocument.parse(text, parser) match {
         case Result.Success(doc)           => doc
         case Result.Warning(problems, doc) =>
           problems.toList.foreach(p => report.warning(describe(p.message), pos))
@@ -140,7 +141,7 @@ private[clue] object GraphQLInterpolator {
     // The assembled document, with each splice stood in for by a placeholder selection (a spliced
     // subquery always stands where a selection set goes, so this keeps the document parseable
     // without knowing what's actually spliced in).
-    val doc: Ast.Document =
+    val doc: ExecutableDocument =
       parseOrAbort(
         GraphQLDocuments.placeholderDocument(parts),
         Position.ofMacroExpansion,
@@ -151,16 +152,20 @@ private[clue] object GraphQLInterpolator {
     // see `clue.FetchClientWithPars.request`), so each splice's declared variables are read from its
     // own enclosing operation (or, inside a fragment, the intersection of every operation's) rather
     // than from one flattened map — see `GraphQLDocuments.spliceScopes`.
-    val scopesByIndex: Map[Int, Map[String, Ast.Type]] = GraphQLDocuments.spliceScopes(doc)
-    val sitesByIndex: Map[Int, String]                 = GraphQLDocuments.spliceSites(doc)
+    val scopesByIndex: Map[Int, Map[String, VariableType]] = GraphQLDocuments.spliceScopes(doc)
+    val sitesByIndex: Map[Int, String]                     = GraphQLDocuments.spliceSites(doc)
 
     // Defensive fallback for a splice `spliceScopes` couldn't place (shouldn't happen): the union of
     // every operation's variables, same as the document-wide view used elsewhere for `VariableDefs`.
-    val headerVariables: Map[String, Ast.Type] = GraphQLDocuments.headerVariables(doc)
+    val headerVariables: Map[String, VariableType] = GraphQLDocuments.headerVariables(doc)
 
     // Parse a `VariableDefs` string (e.g. `"($ep: Episode!)"`) belonging to `ownerName`, the same
     // way, and return its variables.
-    def parseVariableDefs(defs: String, ownerName: String, pos: Position): Map[String, Ast.Type] =
+    def parseVariableDefs(
+      defs:      String,
+      ownerName: String,
+      pos:       Position
+    ): Map[String, VariableType] =
       GraphQLDocuments.headerVariables(
         parseOrAbort(
           GraphQLDocuments.wrapVariableDefs(defs),
@@ -173,7 +178,7 @@ private[clue] object GraphQLInterpolator {
     // for every splice in this `gql` call — it comes from the Scala class the splice is lexically
     // inside, not from `doc`'s own structure — and is layered under each splice's own in-doc scope
     // below.
-    val enclosingVariableDefs: Map[String, Ast.Type] =
+    val enclosingVariableDefs: Map[String, VariableType] =
       enclosingSubquery
         .flatMap(cls => variableDefsOf(cls.typeRef).map(cls -> _))
         .map { case (cls, defs) =>
@@ -218,7 +223,7 @@ private[clue] object GraphQLInterpolator {
       // What this particular splice site declares: the enclosing subquery's `VariableDefs` (if any)
       // plus whatever `doc`'s own structure puts in scope here (its enclosing operation's variables,
       // or — inside a fragment — the intersection of every operation's).
-      val declaredVars: Map[String, Ast.Type] =
+      val declaredVars: Map[String, VariableType] =
         enclosingVariableDefs ++ scopesByIndex.getOrElse(i, headerVariables)
 
       // Where the missing declaration has to be added. Inside a subquery it's always that subquery
@@ -238,12 +243,12 @@ private[clue] object GraphQLInterpolator {
           declaredVars.get(name) match {
             case None                                                            =>
               report.errorAndAbort(
-                s"gql: $declarationSite does not declare variable $$$name required by a spliced subquery (needs ${reqType.name})",
+                s"gql: $declarationSite does not declare variable $$$name required by a spliced subquery (needs ${reqType.render})",
                 arg.asTerm.pos
               )
             case Some(declared) if !GraphQLDocuments.usableAs(declared, reqType) =>
               report.errorAndAbort(
-                s"gql: $declarationSite declares $$$name: ${declared.name} but a spliced subquery requires it usable as ${reqType.name}",
+                s"gql: $declarationSite declares $$$name: ${declared.render} but a spliced subquery requires it usable as ${reqType.render}",
                 arg.asTerm.pos
               )
             case _                                                               => ()
@@ -267,8 +272,8 @@ private[clue] object GraphQLInterpolator {
     // self-contained and cannot spread the host's fragments, so a stub can't affect them.
     if (!anyStubbed) {
       // The enclosing subquery's own `type VariableDefs` (if any) is not covered by
-      // `unusedVariables`, which only looks at `Ast.OperationDefinition.Operation`s — a subquery's
-      // body parses as a `QueryShorthand`, which declares none. Check it separately here.
+      // `unusedVariables`, which only looks at the variables operations declare — a subquery's
+      // body parses as a shorthand query, which declares none. Check it separately here.
       enclosingSubquery.foreach { cls =>
         val label = s"subquery [${cls.name.stripSuffix("$")}]"
         (enclosingVariableDefs.keySet -- GraphQLDocuments.referencedVariables(
