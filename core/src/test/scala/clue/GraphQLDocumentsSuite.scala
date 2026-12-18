@@ -3,19 +3,20 @@
 
 package clue
 
-import grackle.Ast
+import grackle.ExecutableDocument
 import grackle.GraphQLParser
+import grackle.VariableType
 
 class GraphQLDocumentsSuite extends munit.FunSuite {
 
   private val parser: GraphQLParser =
     GraphQLParser(GraphQLParser.defaultConfig.copy(terseError = false))
 
-  private def parseDoc(text: String): Ast.Document =
-    parser.parseText(text).toOption.getOrElse(fail(s"failed to parse: $text"))
+  private def parseDoc(text: String): ExecutableDocument =
+    ExecutableDocument.parse(text, parser).toOption.getOrElse(fail(s"failed to parse: $text"))
 
   // The type of a single variable `$x`, declared with GraphQL type text `tpeText`.
-  private def tpe(tpeText: String): Ast.Type =
+  private def tpe(tpeText: String): VariableType =
     GraphQLDocuments
       .headerVariables(parseDoc(s"query ($$x: $tpeText) { __typename }"))
       .getOrElse("x", fail(s"no variable parsed for type [$tpeText]"))
@@ -51,20 +52,20 @@ class GraphQLDocumentsSuite extends munit.FunSuite {
 
   test("headerVariables of a shorthand query declares none") {
     assertEquals(GraphQLDocuments.headerVariables(parseDoc("{ hero }")),
-                 Map.empty[String, Ast.Type]
+                 Map.empty[String, VariableType]
     )
   }
 
   test("headerVariables of a query (...) header") {
     val vars = GraphQLDocuments.headerVariables(parseDoc("query ($ep: Episode!) { hero }"))
     assertEquals(vars.keySet, Set("ep"))
-    assertEquals(vars("ep").name, "Episode!")
+    assertEquals(vars("ep").render, "Episode!")
   }
 
   test("headerVariables of a named query Foo(...) header") {
     val vars = GraphQLDocuments.headerVariables(parseDoc("query Foo($ep: Episode!) { hero }"))
     assertEquals(vars.keySet, Set("ep"))
-    assertEquals(vars("ep").name, "Episode!")
+    assertEquals(vars("ep").render, "Episode!")
   }
 
   test("headerVariables sees the operation's declared variables in a fragment-first document") {
@@ -72,7 +73,7 @@ class GraphQLDocumentsSuite extends munit.FunSuite {
       parseDoc("fragment f on Character { name } query ($ep: Episode!) { hero }")
     )
     assertEquals(vars.keySet, Set("ep"))
-    assertEquals(vars("ep").name, "Episode!")
+    assertEquals(vars("ep").render, "Episode!")
   }
 
   // usableAs
@@ -127,7 +128,7 @@ class GraphQLDocumentsSuite extends munit.FunSuite {
     val doc    = parseDoc("query ($ep: Episode!) { hero { clue_splice_0: __typename } }")
     val scopes = GraphQLDocuments.spliceScopes(doc)
     assertEquals(scopes(0).keySet, Set("ep"))
-    assertEquals(scopes(0)("ep").name, "Episode!")
+    assertEquals(scopes(0)("ep").render, "Episode!")
   }
 
   test("spliceScopes: two operations each see only their own splice's own variables") {
