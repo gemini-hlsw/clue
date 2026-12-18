@@ -1,8 +1,6 @@
-import com.typesafe.tools.mima.core._
-
 lazy val V = _root_.scalafix.sbt.BuildInfo
 
-ThisBuild / tlBaseVersion     := "0.63"
+ThisBuild / tlBaseVersion     := "0.64"
 Global / onChangedBuildSource := ReloadOnSourceChanges
 
 // The CI matrix covers Scala 3 only, which builds `sbt-clue` for sbt 2.x. Run the scripted tests
@@ -86,11 +84,6 @@ lazy val core =
       moduleName       := "clue-core",
       buildInfoPackage := "clue",
       buildInfoKeys    := Seq[BuildInfoKey](name, version),
-      // `DefinitionRefs` was private
-      mimaBinaryIssueFilters ++= Seq(
-        ProblemFilters.exclude[MissingClassProblem]("clue.GraphQLDocuments$DefinitionRefs"),
-        ProblemFilters.exclude[MissingClassProblem]("clue.GraphQLDocuments$DefinitionRefs$")
-      ),
       libraryDependencies ++=
         Settings.Libraries.Cats.value ++
           Settings.Libraries.CatsEffect.value ++
